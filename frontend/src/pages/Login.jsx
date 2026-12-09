@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { errText } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -81,6 +81,11 @@ export default function Login() {
             >
               {loading ? "Signing in…" : "Sign in to Portal"} <ArrowRight className="ml-2 h-4 w-4" />
             </Button>
+            <p className="text-center text-sm">
+              <Link to="/forgot-password" data-testid="login-forgot-password-link" className="text-cyan-400 hover:text-cyan-300">
+                Forgot password?
+              </Link>
+            </p>
           </form>
           <p className="text-slate-500 text-xs mt-8">Credentials are issued by the Mukman admin team. Contact your manager if you cannot sign in.</p>
         </div>

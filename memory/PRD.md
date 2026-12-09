@@ -49,7 +49,7 @@ Mukman Technologies is a holding group (SchoolCab — school commute, Cabzee —
 
 ## Iteration 3 (2026-09-18)
 - Credentials: all 7 employees now log in with their real phone numbers (7807903265 Abhimanyu, 9560320353 Himanshu, 9220836613 Dipanshu, 9311763047 Miki, 9354439610 Ashish, 9060438347 Sanjay, 9811577867 Charvi), initial password `Schoolcab@1`; Vishnu removed
-- Forced first-login password change: `must_change_password` flag → /change-password page (verified end-to-end); admin password resets also force a change on next login; master admin (CEO) can reset anyone's password from Admin → Employees; CEO account unchanged (mukman.technologies@gmail.com / Mukman@2026)
+- Forced first-login password change: `must_change_password` flag → /change-password page (verified end-to-end); admin password resets also force a change on next login; master admin (CEO) can reset anyone's password from Admin → Employees; CEO account unchanged (mukman.technologies@gmail.com / AdminMukman@321)
 - Timesheet Excel export: GET /api/timesheets/export?period=week|month|ytd|custom(&start&end) — xlsx with Timesheets detail + per-employee Summary sheets; scope = all direct+indirect reportees (CEO sees everyone); 403 for employees without reportees; UI card with period picker + custom dates on Timesheet page
 - Idle hours now require an idle reason (backend 400 + UI validation); reason shown in approver breakdown and Excel export
 

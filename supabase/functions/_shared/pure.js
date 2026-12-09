@@ -395,6 +395,24 @@ export async function verifyJwt(token, secret) {
   return payload;
 }
 
+export const RESET_CODE_MINUTES = 15;
+
+export function resetExpiry(now = Date.now(), minutes = RESET_CODE_MINUTES) {
+  return new Date(now + minutes * 60 * 1000).toISOString();
+}
+
+export function resetStillValid(expiresAt, usedAt, now = Date.now()) {
+  if (usedAt) return false;
+  const expires = new Date(expiresAt).getTime();
+  return Number.isFinite(expires) && expires > now;
+}
+
+export async function hashResetCode(code, secret) {
+  const data = new TextEncoder().encode(`${secret}:${String(code || "").trim()}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function timingSafeEqual(a, b) {
   const enc = new TextEncoder();
   const ba = enc.encode(String(a));

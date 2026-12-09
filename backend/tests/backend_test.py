@@ -7,7 +7,7 @@ import requests
 BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip("/") if os.environ.get("REACT_APP_BACKEND_URL") else "https://mobility-hub-421.preview.emergentagent.com"
 API = f"{BASE_URL}/api"
 
-ADMIN = {"identifier": "mukman.technologies@gmail.com", "password": "Mukman@2026"}
+ADMIN = {"identifier": "mukman.technologies@gmail.com", "password": "AdminMukman@321"}
 ABHI = {"identifier": "9000000002", "password": "Mukman@123"}
 HIMANSHU = {"identifier": "himanshu@mukman.in", "password": "Mukman@123"}
 CRON_SECRET = "mukman-cron-7f3a9c2e5b81d4f6a0c3e7b95d21f486"

@@ -166,7 +166,7 @@ insert into public.users (
   'Pankaj Talan',
   'mukman.technologies@gmail.com',
   '9000000001',
-  extensions.crypt('Mukman@2026', extensions.gen_salt('bf')),
+  extensions.crypt('AdminMukman@321', extensions.gen_salt('bf')),
   'Founder & CEO',
   'Leadership',
   null,

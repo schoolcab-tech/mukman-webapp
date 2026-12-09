@@ -12,6 +12,7 @@ import Feedback from "@/pages/Feedback";
 import OrgChart from "@/pages/OrgChart";
 import Notifications from "@/pages/Notifications";
 import ChangePassword from "@/pages/ChangePassword";
+import ForgotPassword from "@/pages/ForgotPassword";
 import Admin from "@/pages/Admin";
 
 const Loader = () => (
@@ -37,6 +38,7 @@ function App() {
         <Toaster richColors position="top-right" />
         <Routes>
           <Route path="/login" element={<Login />} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/change-password" element={<Protected allowChange><ChangePassword /></Protected>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
@@ -49,6 +51,7 @@ function App() {
             <Route path="/org-chart" element={<OrgChart />} />
             <Route path="/notifications" element={<Notifications />} />
             <Route path="/admin" element={<Protected admin><Admin /></Protected>} />
+            <Route path="/account/password" element={<ChangePassword embedded />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

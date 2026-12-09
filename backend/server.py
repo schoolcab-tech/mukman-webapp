@@ -857,7 +857,7 @@ async def seed():
     await db.cron_runs.create_index("run_id", unique=True)
 
     admin_email = os.environ.get("ADMIN_EMAIL", "mukman.technologies@gmail.com").lower()
-    admin_password = os.environ.get("ADMIN_PASSWORD", "Mukman@2026")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "AdminMukman@321")
     admin = await db.users.find_one({"email": admin_email})
     if not admin:
         doc = {"name": "Pankaj Talan", "email": admin_email, "phone": "9000000001",

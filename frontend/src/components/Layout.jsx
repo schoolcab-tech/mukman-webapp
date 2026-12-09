@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import GlobalSearch from "@/components/GlobalSearch";
 import {
   LayoutGrid, TrendingUp, Award, Sparkles, Calendar, FileCheck,
-  MessageSquareText, Network, BellRing, ShieldAlert, LogOut, Menu, X, Bell, Search,
+  MessageSquareText, Network, BellRing, ShieldAlert, KeyRound, LogOut, Menu, X, Bell, Search,
 } from "lucide-react";
 
 const SECTIONS = [
@@ -33,6 +33,7 @@ const SECTIONS = [
     label: "OPERATIONS & CONTROL",
     items: [
       { to: "/notifications", name: "Notification Hub", icon: BellRing, id: "notifications" },
+      { to: "/account/password", name: "Change Password", icon: KeyRound, id: "password" },
       { to: "/admin", name: "Admin Console", icon: ShieldAlert, id: "admin", adminOnly: true },
     ],
   },

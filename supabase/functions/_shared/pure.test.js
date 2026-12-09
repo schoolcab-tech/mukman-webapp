@@ -12,6 +12,9 @@ import {
   periodRange,
   readCookie,
   reviewRow,
+  hashResetCode,
+  resetExpiry,
+  resetStillValid,
   signJwt,
   overdueTimesheets,
   summaryRow,
@@ -200,6 +203,19 @@ test("overdue timesheets list only people missing more than 3 working days", () 
       ["Asha", ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12"]],
     ],
   );
+});
+
+test("reset codes expire and hash the same code to the same value", async () => {
+  const now = Date.parse("2026-12-10T00:00:00.000Z");
+  assert.equal(resetExpiry(now, 15), "2026-12-10T00:15:00.000Z");
+  assert.equal(resetStillValid("2026-12-10T00:15:00.000Z", null, now), true);
+  assert.equal(resetStillValid("2026-12-10T00:15:00.000Z", "2026-12-10T00:01:00.000Z", now), false);
+  assert.equal(resetStillValid("2026-12-09T23:59:00.000Z", null, now), false);
+  const first = await hashResetCode("123456", "secret");
+  const second = await hashResetCode("123456", "secret");
+  assert.equal(first, second);
+  assert.notEqual(first, await hashResetCode("654321", "secret"));
+  assert.equal(first.length, 64);
 });
 
 test("jwt expires and rejects a bad signature", async () => {

@@ -21,6 +21,7 @@ import {
   buildXlsx,
   exportScope,
   feedbackRow,
+  hashResetCode,
   istDate,
   isUuid,
   addDays,
@@ -28,6 +29,8 @@ import {
   overdueTimesheets,
   periodRange,
   readCookie,
+  resetExpiry,
+  resetStillValid,
   reviewRow,
   signJwt,
   summaryRow,
@@ -224,6 +227,8 @@ async function dispatch(req: Request, supabase: ReturnType<typeof client>, path:
   if (method === "POST" && path === "/auth/logout") return logout();
   if (method === "GET" && path === "/auth/me") return json(await currentUser(req, supabase));
   if (method === "POST" && path === "/auth/change-password") return changePassword(req, supabase);
+  if (method === "POST" && path === "/auth/forgot-password") return forgotPassword(req, supabase);
+  if (method === "POST" && path === "/auth/reset-password") return resetPassword(req, supabase);
 
   if (method === "GET" && path === "/content") return getContent(req, supabase);
   if (method === "PUT" && path.startsWith("/admin/content/")) return updateContent(req, supabase, decodeURIComponent(path.slice("/admin/content/".length)));
@@ -325,6 +330,120 @@ async function changePassword(req: Request, supabase: ReturnType<typeof client>)
   }).eq("id", user.id);
   fail(updateError);
   return json({ ok: true });
+}
+
+const RESET_SENT = "If that email is registered, we sent a 6-digit code. It expires in 15 minutes.";
+
+async function forgotPassword(req: Request, supabase: ReturnType<typeof client>) {
+  const body = await readJson(req);
+  const email = String(body.email || "").trim().toLowerCase();
+  if (!email.includes("@")) return json({ ok: true, message: RESET_SENT });
+  const { data: user, error } = await supabase.from("users").select("id,email,name,active").eq("email", email).maybeSingle();
+  fail(error);
+  if (!user || user.active === false) return json({ ok: true, message: RESET_SENT });
+
+  const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const { count, error: countError } = await supabase
+    .from("password_resets")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", user.id)
+    .gte("created_at", since);
+  fail(countError);
+  if ((count || 0) >= 5) return json({ ok: true, message: RESET_SENT });
+
+  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+  const codeHash = await hashResetCode(code, jwtSecret());
+  const { error: closeError } = await supabase
+    .from("password_resets")
+    .update({ used_at: new Date().toISOString() })
+    .eq("user_id", user.id)
+    .is("used_at", null);
+  fail(closeError);
+  const { error: insertError } = await supabase.from("password_resets").insert({
+    user_id: user.id,
+    code_hash: codeHash,
+    expires_at: resetExpiry(),
+  });
+  fail(insertError);
+  try {
+    await sendResetCode(user.email, String(user.name || ""), code);
+  } catch (error) {
+    await supabase.from("password_resets").update({ used_at: new Date().toISOString() }).eq("user_id", user.id).eq("code_hash", codeHash);
+    if (error instanceof HttpError) throw error;
+    console.error(error);
+    throw new HttpError(503, "Could not send the reset email. Try again in a minute.");
+  }
+  return json({ ok: true, message: RESET_SENT });
+}
+
+async function resetPassword(req: Request, supabase: ReturnType<typeof client>) {
+  const body = await readJson(req);
+  const email = String(body.email || "").trim().toLowerCase();
+  const code = String(body.code || "").replace(/\s+/g, "");
+  const next = String(body.new_password || "");
+  if (!email || !/^\d{6}$/.test(code)) throw new HttpError(400, "That code is incorrect or has expired");
+  if (next.length < 6) throw new HttpError(400, "New password must be at least 6 characters");
+  const { data: user, error } = await supabase.from("users").select("*").eq("email", email).maybeSingle();
+  fail(error);
+  if (!user || user.active === false) throw new HttpError(400, "That code is incorrect or has expired");
+  const { data: resets, error: resetError } = await supabase
+    .from("password_resets")
+    .select("id,code_hash,attempts,expires_at,used_at")
+    .eq("user_id", user.id)
+    .is("used_at", null)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  fail(resetError);
+  const reset = resets?.[0];
+  if (!reset || !resetStillValid(reset.expires_at, reset.used_at) || reset.attempts >= 5) {
+    throw new HttpError(400, "That code is incorrect or has expired");
+  }
+  const expected = await hashResetCode(code, jwtSecret());
+  if (!timingSafeEqual(expected, reset.code_hash)) {
+    const attempts = Number(reset.attempts || 0) + 1;
+    await supabase.from("password_resets").update({
+      attempts,
+      used_at: attempts >= 5 ? new Date().toISOString() : null,
+    }).eq("id", reset.id);
+    throw new HttpError(400, "That code is incorrect or has expired");
+  }
+  const { error: updateError } = await supabase.from("users").update({
+    password_hash: bcrypt.hashSync(next, 10),
+    must_change_password: false,
+  }).eq("id", user.id);
+  fail(updateError);
+  const { error: usedError } = await supabase.from("password_resets").update({
+    used_at: new Date().toISOString(),
+  }).eq("user_id", user.id).is("used_at", null);
+  fail(usedError);
+  const token = await signJwt(
+    { sub: user.id, exp: Math.floor(Date.now() / 1000) + 7 * 86400, type: "access" },
+    jwtSecret(),
+  );
+  const res = json(asUser({ ...user, must_change_password: false }));
+  res.headers.set("set-cookie", accessCookie(token, 7 * 86400));
+  return res;
+}
+
+async function sendResetCode(to: string, name: string, code: string) {
+  const key = Deno.env.get("RESEND_API_KEY");
+  const from = Deno.env.get("EMAIL_FROM");
+  if (!key || !from) throw new HttpError(503, "Password reset email is not configured");
+  const greeting = name ? `Hi ${name},` : "Hi,";
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from,
+      to: [to],
+      subject: "Your Mukman portal password code",
+      text: `${greeting}\n\nYour password reset code is ${code}. It expires in 15 minutes.\n\nIf you did not ask for this, you can ignore this email.\n`,
+    }),
+  });
+  if (!response.ok) {
+    console.error("reset email failed", response.status);
+    throw new HttpError(503, "Could not send the reset email. Try again in a minute.");
+  }
 }
 
 async function getContent(req: Request, supabase: ReturnType<typeof client>) {
