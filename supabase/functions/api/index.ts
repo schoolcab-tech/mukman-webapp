@@ -25,6 +25,14 @@ import {
   istDate,
   isUuid,
   addDays,
+  managersAbove,
+  slaAccess,
+  validateSla,
+  leaveBalances,
+  leaveDayCount,
+  leaveWorkingDates,
+  splitLeaveDays,
+  validateLeaveRequest,
   monthBounds,
   overdueTimesheets,
   periodRange,
@@ -234,6 +242,25 @@ async function dispatch(req: Request, supabase: ReturnType<typeof client>, path:
   if (method === "PUT" && path.startsWith("/admin/content/")) return updateContent(req, supabase, decodeURIComponent(path.slice("/admin/content/".length)));
   if (method === "POST" && path === "/admin/ai-enhance") return aiEnhance(req, supabase);
   if (method === "GET" && path === "/org-chart") return orgChart(req, supabase);
+  const personPage = path.match(/^\/people\/([^/]+)$/);
+  if (method === "GET" && personPage) return personProfile(req, supabase, personPage[1]);
+  const personSlas = path.match(/^\/people\/([^/]+)\/slas$/);
+  if (method === "POST" && personSlas) return createSla(req, supabase, personSlas[1]);
+  const slaUpdate = path.match(/^\/slas\/([^/]+)$/);
+  if (method === "PUT" && slaUpdate) return updateSla(req, supabase, slaUpdate[1]);
+  const slaRemove = path.match(/^\/slas\/([^/]+)\/remove$/);
+  if (method === "POST" && slaRemove) return removeSla(req, supabase, slaRemove[1]);
+
+  if (method === "GET" && path === "/leave") return leaveOverview(req, supabase, url);
+  if (method === "POST" && path === "/leave/requests") return submitLeave(req, supabase);
+  const leaveAction = path.match(/^\/leave\/requests\/([^/]+)\/(approve|reject|cancel)$/);
+  if (method === "POST" && leaveAction) return actOnLeave(req, supabase, leaveAction[1], leaveAction[2]);
+  if (method === "GET" && path === "/admin/leave/balances") return adminLeaveBalances(req, supabase);
+  const openingUpdate = path.match(/^\/admin\/leave\/opening\/([^/]+)$/);
+  if (method === "PUT" && openingUpdate) return setOpeningBalance(req, supabase, openingUpdate[1]);
+  if (method === "POST" && path === "/admin/holidays") return addHoliday(req, supabase);
+  const holidayRemove = path.match(/^\/admin\/holidays\/(\d{4}-\d{2}-\d{2})\/remove$/);
+  if (method === "POST" && holidayRemove) return removeHoliday(req, supabase, holidayRemove[1]);
 
   if (method === "POST" && path === "/timesheets") return submitTimesheet(req, supabase);
   if (method === "GET" && path === "/timesheets/my") return myTimesheets(req, supabase, url);
@@ -243,6 +270,8 @@ async function dispatch(req: Request, supabase: ReturnType<typeof client>, path:
   if (method === "GET" && path === "/timesheets/export") return exportTimesheets(req, supabase, url);
   const timesheetReview = path.match(/^\/timesheets\/([^/]+)\/(approve|reject)$/);
   if (method === "POST" && timesheetReview) return reviewTimesheet(req, supabase, timesheetReview[1], timesheetReview[2]);
+  const timesheetReopen = path.match(/^\/timesheets\/([^/]+)\/reopen$/);
+  if (method === "POST" && timesheetReopen) return reopenTimesheet(req, supabase, timesheetReopen[1]);
 
   if (method === "POST" && path === "/reviews") return submitReview(req, supabase);
   if (method === "GET" && path === "/reviews/my") return myReviews(req, supabase);
@@ -572,6 +601,477 @@ async function orgChart(req: Request, supabase: ReturnType<typeof client>) {
   return json({ people, virtual, slack_team_id: Deno.env.get("SLACK_TEAM_ID") || "" });
 }
 
+const PERSON_FIELDS = "id,name,email,title,department,reports_to,also_reports_to,role,slack_id,active";
+const SLA_FIELDS = "id,user_id,title,description,target,review_period,active,created_by,updated_by,created_at,updated_at";
+
+function personCard(row: Record<string, unknown> | undefined | null) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    title: row.title || "",
+    department: row.department || "",
+    slack_id: row.slack_id || "",
+    reports_to: row.reports_to || null,
+  };
+}
+
+async function activePeople(supabase: ReturnType<typeof client>) {
+  const { data, error } = await supabase.from("users").select(PERSON_FIELDS).eq("active", true).limit(500);
+  fail(error);
+  return data || [];
+}
+
+async function personProfile(req: Request, supabase: ReturnType<typeof client>, id: string) {
+  const user = await currentUser(req, supabase);
+  const personId = id === "me" ? String(user.id) : id;
+  if (!isUuid(personId)) throw new HttpError(404, "Person not found");
+  const people = await activePeople(supabase);
+  const byId = new Map(people.map((p) => [String(p.id), p]));
+  const person = byId.get(personId);
+  if (!person) throw new HttpError(404, "Person not found");
+  const manager = person.reports_to ? byId.get(String(person.reports_to)) : null;
+  const skipManager = manager?.reports_to ? byId.get(String(manager.reports_to)) : null;
+  const alsoManagers = (Array.isArray(person.also_reports_to) ? person.also_reports_to : [])
+    .map((mid: string) => byId.get(String(mid)))
+    .filter(Boolean);
+  const chain = [];
+  let cursor = manager;
+  const seen = new Set([personId]);
+  while (cursor && !seen.has(String(cursor.id))) {
+    seen.add(String(cursor.id));
+    chain.unshift(personCard(cursor));
+    cursor = cursor.reports_to ? byId.get(String(cursor.reports_to)) : null;
+  }
+  const reportees = people.filter((p) =>
+    String(p.reports_to || "") === personId ||
+    (Array.isArray(p.also_reports_to) && p.also_reports_to.map(String).includes(personId))
+  );
+  const access = slaAccess(people, user.id, user.role, personId);
+  let slas: unknown[] = [];
+  let history: unknown[] = [];
+  if (access.view) {
+    const { data, error } = await supabase
+      .from("slas")
+      .select(SLA_FIELDS)
+      .eq("user_id", personId)
+      .eq("active", true)
+      .order("created_at");
+    fail(error);
+    slas = (data || []).map((row) => ({ ...row, updated_by_name: byId.get(String(row.updated_by || ""))?.name || "" }));
+    const { data: log, error: logError } = await supabase
+      .from("sla_history")
+      .select("id,sla_id,action,changed_by,before,after,created_at")
+      .eq("user_id", personId)
+      .order("created_at", { ascending: false })
+      .limit(30);
+    fail(logError);
+    history = (log || []).map((row) => ({ ...row, changed_by_name: byId.get(String(row.changed_by || ""))?.name || "" }));
+  }
+  return json({
+    person: personCard(person),
+    is_me: personId === String(user.id),
+    manager: personCard(manager),
+    skip_manager: personCard(skipManager),
+    also_reports_to: alsoManagers.map(personCard),
+    chain,
+    reportees: reportees.map(personCard),
+    above_count: managersAbove(people, personId).length,
+    can_view_slas: access.view,
+    can_edit_slas: access.edit,
+    slas,
+    sla_history: history,
+  });
+}
+
+async function slaEditor(req: Request, supabase: ReturnType<typeof client>, personId: string) {
+  const user = await currentUser(req, supabase);
+  const people = await activePeople(supabase);
+  const access = slaAccess(people, user.id, user.role, personId);
+  if (!access.edit) throw new HttpError(403, "Only this person's manager, skip manager or admin can change their SLAs");
+  return user;
+}
+
+async function createSla(req: Request, supabase: ReturnType<typeof client>, personId: string) {
+  if (!isUuid(personId)) throw new HttpError(404, "Person not found");
+  const user = await slaEditor(req, supabase, personId);
+  const checked = validateSla(await readJson(req));
+  if (typeof checked === "string") throw new HttpError(400, checked);
+  const now = new Date().toISOString();
+  const { data, error } = await supabase.from("slas").insert({
+    ...checked,
+    user_id: personId,
+    created_by: user.id,
+    updated_by: user.id,
+    created_at: now,
+    updated_at: now,
+  }).select(SLA_FIELDS).single();
+  fail(error);
+  const { error: logError } = await supabase.from("sla_history").insert({
+    sla_id: data.id, user_id: personId, action: "created", changed_by: user.id, before: null, after: data,
+  });
+  fail(logError);
+  if (personId !== String(user.id)) {
+    await notify(supabase, personId, "status_update", "New SLA added", `${user.name} added an SLA for you: ${checked.title}.`);
+  }
+  return json(data);
+}
+
+async function loadSla(supabase: ReturnType<typeof client>, id: string) {
+  if (!isUuid(id)) throw new HttpError(404, "SLA not found");
+  const { data, error } = await supabase.from("slas").select(SLA_FIELDS).eq("id", id).maybeSingle();
+  fail(error);
+  if (!data || !data.active) throw new HttpError(404, "SLA not found");
+  return data;
+}
+
+async function updateSla(req: Request, supabase: ReturnType<typeof client>, id: string) {
+  const before = await loadSla(supabase, id);
+  const user = await slaEditor(req, supabase, String(before.user_id));
+  const checked = validateSla(await readJson(req));
+  if (typeof checked === "string") throw new HttpError(400, checked);
+  const { data, error } = await supabase.from("slas").update({
+    ...checked,
+    updated_by: user.id,
+    updated_at: new Date().toISOString(),
+  }).eq("id", id).select(SLA_FIELDS).single();
+  fail(error);
+  const { error: logError } = await supabase.from("sla_history").insert({
+    sla_id: id, user_id: before.user_id, action: "updated", changed_by: user.id, before, after: data,
+  });
+  fail(logError);
+  if (String(before.user_id) !== String(user.id)) {
+    await notify(supabase, String(before.user_id), "status_update", "SLA updated", `${user.name} updated your SLA: ${checked.title}.`);
+  }
+  return json(data);
+}
+
+async function removeSla(req: Request, supabase: ReturnType<typeof client>, id: string) {
+  const before = await loadSla(supabase, id);
+  const user = await slaEditor(req, supabase, String(before.user_id));
+  const { error } = await supabase.from("slas").update({
+    active: false,
+    updated_by: user.id,
+    updated_at: new Date().toISOString(),
+  }).eq("id", id);
+  fail(error);
+  const { error: logError } = await supabase.from("sla_history").insert({
+    sla_id: id, user_id: before.user_id, action: "removed", changed_by: user.id, before, after: null,
+  });
+  fail(logError);
+  if (String(before.user_id) !== String(user.id)) {
+    await notify(supabase, String(before.user_id), "status_update", "SLA removed", `${user.name} removed your SLA: ${before.title}.`);
+  }
+  return json({ ok: true });
+}
+
+const LEAVE_FIELDS =
+  "id,user_id,user_name,leave_type,start_date,end_date,half_day,days,paid_days,unpaid_days,reason,status,approver_id,reviewed_by,reviewed_at,comment,created_at";
+const LEAVE_LABEL: Record<string, string> = { earned: "Earned leave", sick: "Sick leave", maternity: "Maternity leave" };
+
+async function holidayDates(supabase: ReturnType<typeof client>, from: string, to: string) {
+  const { data, error } = await supabase.from("holidays").select("date,name").gte("date", from).lte("date", to).order("date");
+  fail(error);
+  return data || [];
+}
+
+async function personLeaveState(supabase: ReturnType<typeof client>, userId: string, excludeId = "") {
+  const { data: opening, error: openingError } = await supabase
+    .from("leave_opening_balances")
+    .select("as_of,earned,sick")
+    .eq("user_id", userId)
+    .maybeSingle();
+  fail(openingError);
+  const { data: requests, error } = await supabase
+    .from("leave_requests")
+    .select("id,leave_type,start_date,end_date,status,paid_days")
+    .eq("user_id", userId)
+    .in("status", ["pending", "approved"])
+    .limit(1000);
+  fail(error);
+  return { opening: opening || null, requests: (requests || []).filter((r) => String(r.id) !== excludeId) };
+}
+
+async function leaveOverview(req: Request, supabase: ReturnType<typeof client>, url: URL) {
+  const user = await currentUser(req, supabase);
+  const today = istDate();
+  const month = /^\d{4}-\d{2}$/.test(url.searchParams.get("month") || "") ? String(url.searchParams.get("month")) : today.slice(0, 7);
+  const monthStart = `${month}-01`;
+  const [monthYear, monthNumber] = month.split("-").map(Number);
+  const monthEnd = new Date(Date.UTC(monthYear, monthNumber, 0)).toISOString().slice(0, 10);
+
+  const state = await personLeaveState(supabase, String(user.id));
+  const balances = leaveBalances({ opening: state.opening, requests: state.requests, asOf: today });
+  const { data: mine, error: mineError } = await supabase
+    .from("leave_requests")
+    .select(LEAVE_FIELDS)
+    .eq("user_id", user.id)
+    .order("start_date", { ascending: false })
+    .limit(100);
+  fail(mineError);
+  let approvalsQuery = supabase.from("leave_requests").select(LEAVE_FIELDS).eq("status", "pending");
+  if (user.role !== "admin") approvalsQuery = approvalsQuery.eq("approver_id", user.id);
+  const { data: approvals, error: approvalsError } = await approvalsQuery.order("start_date").limit(200);
+  fail(approvalsError);
+  const people = await activePeople(supabase);
+  const teamIds = [String(user.id), ...exportScope(people, user.id, user.role).map((p) => String(p.id))];
+  const { data: team, error: teamError } = await supabase
+    .from("leave_requests")
+    .select("id,user_id,user_name,leave_type,start_date,end_date,half_day,status")
+    .in("user_id", teamIds)
+    .in("status", ["pending", "approved"])
+    .lte("start_date", monthEnd)
+    .gte("end_date", monthStart)
+    .limit(500);
+  fail(teamError);
+  const year = month.slice(0, 4);
+  const holidays = await holidayDates(supabase, `${year}-01-01`, `${year}-12-31`);
+  return json({
+    today,
+    month,
+    balances,
+    requests: mine || [],
+    approvals: approvals || [],
+    team: team || [],
+    holidays,
+    has_manager: Boolean(user.reports_to),
+  });
+}
+
+async function fillLeaveTimesheets(
+  supabase: ReturnType<typeof client>,
+  request: Record<string, unknown>,
+  reviewerId: string | null,
+) {
+  if (request.half_day) return;
+  const start = String(request.start_date);
+  const end = String(request.end_date);
+  const holidays = (await holidayDates(supabase, start, end)).map((h) => String(h.date));
+  const dates = leaveWorkingDates(start, end, holidays);
+  if (!dates.length) return;
+  const { data: existing, error } = await supabase
+    .from("timesheets")
+    .select("date")
+    .eq("user_id", request.user_id)
+    .gte("date", start)
+    .lte("date", end);
+  fail(error);
+  const taken = new Set((existing || []).map((row) => String(row.date)));
+  const now = new Date().toISOString();
+  const rows = dates.filter((d) => !taken.has(d)).map((date) => ({
+    user_id: request.user_id,
+    user_name: request.user_name || "",
+    date,
+    status: "leave",
+    tasks: [],
+    idle_hours: 0,
+    idle_reason: "",
+    hours: 0,
+    total_hours: 0,
+    achievements: "",
+    approval_status: "approved",
+    approver_id: reviewerId,
+    comments: `${LEAVE_LABEL[String(request.leave_type)] || "Leave"} (approved leave request)`,
+    created_at: now,
+    reviewed_at: now,
+    reviewed_by: reviewerId,
+    leave_request_id: request.id,
+  }));
+  if (!rows.length) return;
+  const { error: insertError } = await supabase.from("timesheets").insert(rows);
+  fail(insertError);
+}
+
+async function submitLeave(req: Request, supabase: ReturnType<typeof client>) {
+  const user = await currentUser(req, supabase);
+  const today = istDate();
+  const checked = validateLeaveRequest(await readJson(req), today);
+  if (typeof checked === "string") throw new HttpError(400, checked);
+  const { data: overlap, error: overlapError } = await supabase
+    .from("leave_requests")
+    .select("id")
+    .eq("user_id", user.id)
+    .in("status", ["pending", "approved"])
+    .lte("start_date", checked.end_date)
+    .gte("end_date", checked.start_date)
+    .limit(1);
+  fail(overlapError);
+  if ((overlap || []).length) throw new HttpError(400, "You already have leave on some of these dates");
+  const holidays = (await holidayDates(supabase, checked.start_date, checked.end_date)).map((h) => String(h.date));
+  const days = leaveDayCount(checked, holidays);
+  if (!days) throw new HttpError(400, "These dates have no working days (Sundays and holidays are not counted)");
+  const state = await personLeaveState(supabase, String(user.id));
+  const asOf = checked.start_date > today ? checked.start_date : today;
+  const split = splitLeaveDays(checked.leave_type, days, leaveBalances({ opening: state.opening, requests: state.requests, asOf }));
+  const approver = user.reports_to ? String(user.reports_to) : null;
+  const now = new Date().toISOString();
+  const { data, error } = await supabase.from("leave_requests").insert({
+    ...checked,
+    user_id: user.id,
+    user_name: user.name,
+    days,
+    ...split,
+    status: approver ? "pending" : "approved",
+    approver_id: approver,
+    reviewed_by: approver ? null : user.id,
+    reviewed_at: approver ? null : now,
+    created_at: now,
+  }).select(LEAVE_FIELDS).single();
+  fail(error);
+  if (approver) {
+    const unpaid = split.unpaid_days ? ` (${split.unpaid_days} unpaid)` : "";
+    await notify(
+      supabase,
+      approver,
+      "approval_request",
+      `Leave approval: ${user.name}`,
+      `${user.name} applied for ${LEAVE_LABEL[checked.leave_type]}, ${checked.start_date} to ${checked.end_date}: ${days} day(s)${unpaid}. Please review.`,
+    );
+  } else {
+    await fillLeaveTimesheets(supabase, data, String(user.id));
+  }
+  return json(data);
+}
+
+async function actOnLeave(req: Request, supabase: ReturnType<typeof client>, id: string, action: string) {
+  const user = await currentUser(req, supabase);
+  if (!isUuid(id)) throw new HttpError(404, "Leave request not found");
+  const body = await readJson(req);
+  const comment = String(body.comment || "").trim().slice(0, 500);
+  const { data: leave, error } = await supabase.from("leave_requests").select(LEAVE_FIELDS).eq("id", id).maybeSingle();
+  fail(error);
+  if (!leave) throw new HttpError(404, "Leave request not found");
+  const today = istDate();
+  const label = LEAVE_LABEL[String(leave.leave_type)] || "Leave";
+
+  if (action === "cancel") {
+    const own = String(leave.user_id) === String(user.id);
+    if (!own && user.role !== "admin") throw new HttpError(403, "You can only cancel your own leave");
+    if (!["pending", "approved"].includes(String(leave.status))) throw new HttpError(400, "This leave is already closed");
+    if (leave.status === "approved" && String(leave.start_date) <= today && user.role !== "admin") {
+      throw new HttpError(400, "Leave that has already started can only be cancelled by admin");
+    }
+    const { error: updateError } = await supabase.from("leave_requests").update({
+      status: "cancelled",
+      comment: comment || leave.comment,
+      reviewed_at: new Date().toISOString(),
+    }).eq("id", id);
+    fail(updateError);
+    const { error: cleanError } = await supabase
+      .from("timesheets")
+      .delete()
+      .eq("leave_request_id", id)
+      .gte("date", today);
+    fail(cleanError);
+    if (leave.approver_id && String(leave.approver_id) !== String(user.id)) {
+      await notify(supabase, String(leave.approver_id), "status_update", `Leave cancelled: ${leave.user_name}`,
+        `${leave.user_name}'s ${label.toLowerCase()} (${leave.start_date} to ${leave.end_date}) was cancelled.`);
+    }
+    return json({ ok: true });
+  }
+
+  if (leave.status !== "pending") throw new HttpError(400, "Already reviewed");
+  if (String(leave.approver_id || "") !== String(user.id) && user.role !== "admin") {
+    throw new HttpError(403, "Not the approver for this leave");
+  }
+  let update: Record<string, unknown> = {
+    status: action === "approve" ? "approved" : "rejected",
+    comment,
+    reviewed_by: user.id,
+    reviewed_at: new Date().toISOString(),
+  };
+  if (action === "approve") {
+    // Recheck the balance at approval time, in case other leave was approved meanwhile.
+    const state = await personLeaveState(supabase, String(leave.user_id), id);
+    const asOf = String(leave.start_date) > today ? String(leave.start_date) : today;
+    const split = splitLeaveDays(String(leave.leave_type), Number(leave.days), leaveBalances({ opening: state.opening, requests: state.requests, asOf }));
+    update = { ...update, ...split };
+  }
+  const { data: updated, error: updateError } = await supabase.from("leave_requests").update(update).eq("id", id).select(LEAVE_FIELDS).single();
+  fail(updateError);
+  if (action === "approve") await fillLeaveTimesheets(supabase, updated, String(user.id));
+  const verb = action === "approve" ? "approved" : "rejected";
+  const unpaid = action === "approve" && Number(updated.unpaid_days) > 0 ? ` ${updated.unpaid_days} day(s) are unpaid.` : "";
+  await notify(
+    supabase,
+    String(leave.user_id),
+    "status_update",
+    `Leave ${verb}: ${leave.start_date}`,
+    `Your ${label.toLowerCase()} for ${leave.start_date} to ${leave.end_date} was ${verb} by ${user.name}.${unpaid}` + (comment ? ` Comment: ${comment}` : ""),
+  );
+  return json(updated);
+}
+
+async function requireAdmin(req: Request, supabase: ReturnType<typeof client>) {
+  const user = await currentUser(req, supabase);
+  if (user.role !== "admin") throw new HttpError(403, "Admin only");
+  return user;
+}
+
+async function adminLeaveBalances(req: Request, supabase: ReturnType<typeof client>) {
+  await requireAdmin(req, supabase);
+  const today = istDate();
+  const people = await activePeople(supabase);
+  const { data: openings, error } = await supabase.from("leave_opening_balances").select("user_id,as_of,earned,sick").limit(1000);
+  fail(error);
+  const { data: requests, error: requestError } = await supabase
+    .from("leave_requests")
+    .select("user_id,leave_type,start_date,status,paid_days")
+    .in("status", ["pending", "approved"])
+    .limit(10000);
+  fail(requestError);
+  const openingBy = new Map((openings || []).map((o) => [String(o.user_id), o]));
+  const rows = people
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    .map((p) => {
+      const opening = openingBy.get(String(p.id)) || null;
+      const mine = (requests || []).filter((r) => String(r.user_id) === String(p.id));
+      return { id: p.id, name: p.name, title: p.title || "", opening, balances: leaveBalances({ opening, requests: mine, asOf: today }) };
+    });
+  return json(rows);
+}
+
+async function setOpeningBalance(req: Request, supabase: ReturnType<typeof client>, userId: string) {
+  const user = await requireAdmin(req, supabase);
+  if (!isUuid(userId)) throw new HttpError(404, "Person not found");
+  const body = await readJson(req);
+  const asOf = String(body.as_of || "2027-01-01");
+  if (!/^\d{4}-\d{2}-01$/.test(asOf)) throw new HttpError(400, "The opening date must be the 1st of a month");
+  const earned = Number(body.earned);
+  const sick = body.sick === "" || body.sick == null ? null : Number(body.sick);
+  if (!Number.isFinite(earned) || earned < 0 || earned > 365) throw new HttpError(400, "Enter a valid earned leave balance");
+  if (sick != null && (!Number.isFinite(sick) || sick < 0 || sick > 30)) throw new HttpError(400, "Enter a valid sick leave balance");
+  const { error } = await supabase.from("leave_opening_balances").upsert({
+    user_id: userId,
+    as_of: asOf,
+    earned,
+    sick,
+    updated_by: user.id,
+    updated_at: new Date().toISOString(),
+  });
+  fail(error);
+  return json({ ok: true });
+}
+
+async function addHoliday(req: Request, supabase: ReturnType<typeof client>) {
+  await requireAdmin(req, supabase);
+  const body = await readJson(req);
+  const date = String(body.date || "");
+  const name = String(body.name || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, "Choose a date");
+  if (!name) throw new HttpError(400, "Give the holiday a name");
+  const { error } = await supabase.from("holidays").upsert({ date, name: name.slice(0, 120) });
+  fail(error);
+  return json({ ok: true });
+}
+
+async function removeHoliday(req: Request, supabase: ReturnType<typeof client>, date: string) {
+  await requireAdmin(req, supabase);
+  const { error } = await supabase.from("holidays").delete().eq("date", date);
+  fail(error);
+  return json({ ok: true });
+}
+
 async function submitTimesheet(req: Request, supabase: ReturnType<typeof client>) {
   const user = await currentUser(req, supabase);
   const body = await readJson(req);
@@ -729,6 +1229,56 @@ async function reviewTimesheet(req: Request, supabase: ReturnType<typeof client>
     "status_update",
     `Timesheet ${verb}: ${sheet.date}`,
     `Your timesheet for ${sheet.date} was ${verb} by ${user.name}.` + (comment ? ` Comment: ${comment}` : ""),
+  );
+  return json({ ok: true });
+}
+
+async function reopenTimesheet(req: Request, supabase: ReturnType<typeof client>, id: string) {
+  const user = await currentUser(req, supabase);
+  if (!isUuid(id)) throw new HttpError(404, "Timesheet not found");
+  const body = await readJson(req);
+  const reason = String(body.reason || "").trim();
+  if (reason.length < 5) throw new HttpError(400, "Give a reason for reopening this day");
+  const { data: sheet, error } = await supabase.from("timesheets").select("*").eq("id", id).maybeSingle();
+  fail(error);
+  if (!sheet) throw new HttpError(404, "Timesheet not found");
+  if (sheet.approval_status !== "approved") throw new HttpError(400, "Only an approved timesheet can be reopened");
+  const approverId = String(sheet.reviewed_by || sheet.approver_id || "");
+  let allowed = user.role === "admin" || (approverId !== "" && approverId === user.id);
+  if (!allowed && approverId) {
+    const { data: approver, error: approverError } = await supabase
+      .from("users")
+      .select("id,reports_to")
+      .eq("id", approverId)
+      .maybeSingle();
+    fail(approverError);
+    allowed = !!approver && String(approver.reports_to || "") === user.id;
+  }
+  if (!allowed) {
+    throw new HttpError(403, "Only admin, the manager who approved this day or their manager can reopen it");
+  }
+  const { error: logError } = await supabase.from("timesheet_overrides").insert({
+    timesheet_id: sheet.id,
+    user_id: sheet.user_id,
+    date: sheet.date,
+    overridden_by: user.id,
+    reason,
+    previous: sheet,
+  });
+  fail(logError);
+  const { error: updateError } = await supabase.from("timesheets").update({
+    approval_status: "reopened",
+    comments: `Reopened by ${user.name}: ${reason}`,
+    reviewed_by: null,
+    reviewed_at: null,
+  }).eq("id", id);
+  fail(updateError);
+  await notify(
+    supabase,
+    sheet.user_id,
+    "status_update",
+    `Timesheet reopened: ${sheet.date}`,
+    `${user.name} reopened your approved timesheet for ${sheet.date}. Reason: ${reason}. Please check it and submit it again.`,
   );
   return json({ ok: true });
 }

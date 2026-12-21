@@ -14,6 +14,7 @@ const STATUS_STYLE = {
   approved: "bg-emerald-100 text-emerald-800 border-emerald-300/50",
   pending: "bg-amber-100 text-amber-800 border-amber-300/50",
   rejected: "bg-rose-100 text-rose-800 border-rose-300/50",
+  reopened: "bg-violet-100 text-violet-800 border-violet-300/50",
 };
 
 const TASK_CATEGORIES = ["Core Activity", "Ad-hoc Activity assigned by team", "Other Activities"];
@@ -158,6 +159,9 @@ export default function Timesheet() {
   const [personEnd, setPersonEnd] = useState("");
   const [exportingPerson, setExportingPerson] = useState(false);
   const [gaps, setGaps] = useState([]);
+  const [reopenEntry, setReopenEntry] = useState(null);
+  const [reopenReason, setReopenReason] = useState("");
+  const [reopening, setReopening] = useState(false);
 
   const load = () => {
     const sheetUrl = viewUser
@@ -242,6 +246,42 @@ export default function Timesheet() {
       load();
     } catch (e) {
       toast.error(errText(e.response?.data?.detail));
+    }
+  };
+
+  // Admin, the manager who approved the day, or that manager's own manager can reopen an approved day.
+  const canReopen = (entry) => {
+    if (!entry || entry.approval_status !== "approved" || !user) return false;
+    if (user.role === "admin") return true;
+    const approverId = entry.reviewed_by || entry.approver_id;
+    if (!approverId) return false;
+    if (approverId === user.id) return true;
+    const approver = people.find((person) => person.id === approverId);
+    return !!approver && approver.reports_to === user.id;
+  };
+
+  const startReopen = (entry) => {
+    setReopenReason("");
+    setReopenEntry(entry);
+  };
+
+  const submitReopen = async () => {
+    if (!reopenEntry) return;
+    if (reopenReason.trim().length < 5) {
+      toast.error("Give a reason for reopening this day");
+      return;
+    }
+    setReopening(true);
+    try {
+      await api.post(`/timesheets/${reopenEntry.id}/reopen`, { reason: reopenReason.trim() });
+      toast.success("Timesheet reopened. The employee has been asked to resubmit it.");
+      setReopenEntry(null);
+      setSelected(null);
+      load();
+    } catch (e) {
+      toast.error(errText(e.response?.data?.detail));
+    } finally {
+      setReopening(false);
     }
   };
 
@@ -490,6 +530,19 @@ export default function Timesheet() {
                 </div>
                 <TaskBreakdown entry={entry} />
                 {entry.comments && <p className="text-xs text-slate-500 mt-2">Comment: {entry.comments}</p>}
+                {canReopen(entry) && (
+                  <div className="mt-3">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      data-testid={`timesheet-reopen-button-${entry.date}`}
+                      onClick={() => startReopen(entry)}
+                      className="border-violet-300 text-violet-700 hover:bg-violet-50"
+                    >
+                      Reopen (approved by mistake)
+                    </Button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -529,6 +582,7 @@ export default function Timesheet() {
           <span className="flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-emerald-200 border border-emerald-400/50" /> Approved</span>
           <span className="flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-amber-200 border border-amber-400/50" /> Pending approval</span>
           <span className="flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-rose-200 border border-rose-400/50" /> Rejected</span>
+          <span className="flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-violet-200 border border-violet-400/50" /> Reopened</span>
           <span className="flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-red-100 border border-red-400/60" /> Missing</span>
         </div>
       </div>
@@ -583,6 +637,17 @@ export default function Timesheet() {
                   {entries[selected].comments ? ` · ${entries[selected].comments}` : ""}
                 </p>
                 <TaskBreakdown entry={entries[selected]} />
+                {canReopen(entries[selected]) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid="timesheet-dialog-reopen-button"
+                    onClick={() => startReopen(entries[selected])}
+                    className="mt-4 border-violet-300 text-violet-700 hover:bg-violet-50"
+                  >
+                    Reopen (approved by mistake)
+                  </Button>
+                )}
               </div>
             ) : (
               <p className="text-sm text-slate-500">No timesheet was submitted for this day.</p>
@@ -594,6 +659,11 @@ export default function Timesheet() {
             </div>
           ) : (
             <div className="space-y-4">
+              {entries[selected]?.approval_status === "reopened" && (
+                <p className="text-sm rounded-xl border border-violet-300/60 bg-violet-50 text-violet-800 px-3 py-2" data-testid="timesheet-reopened-note">
+                  This day was reopened. {entries[selected].comments} Please check it and submit it again.
+                </p>
+              )}
               <div className="space-y-2">
                 <Label>Mark the day</Label>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" data-testid="timesheet-day-mark">
@@ -692,6 +762,42 @@ export default function Timesheet() {
                 {saving ? "Submitting…" : "Submit for approval"}
               </Button>
             )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!reopenEntry} onOpenChange={(o) => !o && setReopenEntry(null)}>
+        <DialogContent data-testid="timesheet-reopen-dialog" className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="font-display">Reopen approved timesheet</DialogTitle>
+          </DialogHeader>
+          {reopenEntry && (
+            <div className="space-y-3">
+              <p className="text-sm text-slate-600">
+                {reopenEntry.user_name} · {reopenEntry.date}. The day goes back to them to edit and submit again, and they are notified.
+              </p>
+              <div className="space-y-2">
+                <Label htmlFor="timesheet-reopen-reason">Reason</Label>
+                <Textarea
+                  id="timesheet-reopen-reason"
+                  data-testid="timesheet-reopen-reason"
+                  value={reopenReason}
+                  onChange={(e) => setReopenReason(e.target.value)}
+                  placeholder="Why was this approved by mistake?"
+                />
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setReopenEntry(null)}>Cancel</Button>
+            <Button
+              data-testid="timesheet-reopen-confirm"
+              onClick={submitReopen}
+              disabled={reopening || reopenReason.trim().length < 5}
+              className="bg-violet-600 hover:bg-violet-500 text-white"
+            >
+              {reopening ? "Reopening…" : "Reopen"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

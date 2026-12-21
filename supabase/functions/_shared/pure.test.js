@@ -226,3 +226,95 @@ test("jwt expires and rejects a bad signature", async () => {
   const expired = await signJwt({ sub: "user-1", exp: Math.floor(Date.now() / 1000) - 10, type: "access" }, "secret");
   await assert.rejects(() => verifyJwt(expired, "secret"), /expired/);
 });
+
+import { managersAbove, slaAccess, validateSla } from "./pure.js";
+
+const slaPeople = [
+  { id: "ceo", reports_to: null, also_reports_to: [] },
+  { id: "head", reports_to: "ceo", also_reports_to: [] },
+  { id: "lead", reports_to: "head", also_reports_to: [] },
+  { id: "dotted", reports_to: "ceo", also_reports_to: [] },
+  { id: "emp", reports_to: "lead", also_reports_to: ["dotted"] },
+  { id: "peer", reports_to: "lead", also_reports_to: [] },
+];
+
+test("managersAbove walks reports_to and also_reports_to", () => {
+  assert.deepEqual(managersAbove(slaPeople, "emp").map((u) => u.id).sort(), ["ceo", "dotted", "head", "lead"]);
+  assert.deepEqual(managersAbove(slaPeople, "ceo"), []);
+});
+
+test("slaAccess lets managers and skip managers edit, the chain view", () => {
+  assert.deepEqual(slaAccess(slaPeople, "lead", "employee", "emp"), { view: true, edit: true });
+  assert.deepEqual(slaAccess(slaPeople, "dotted", "employee", "emp"), { view: true, edit: true });
+  assert.deepEqual(slaAccess(slaPeople, "head", "employee", "emp"), { view: true, edit: true });
+  assert.deepEqual(slaAccess(slaPeople, "ceo", "employee", "emp"), { view: true, edit: true });
+  assert.deepEqual(slaAccess(slaPeople, "emp", "employee", "emp"), { view: true, edit: false });
+  assert.deepEqual(slaAccess(slaPeople, "peer", "employee", "emp"), { view: false, edit: false });
+  assert.deepEqual(slaAccess(slaPeople, "ceo", "employee", "lead"), { view: true, edit: true });
+  assert.deepEqual(slaAccess(slaPeople, "ceo", "employee", "peer"), { view: true, edit: false });
+  assert.deepEqual(slaAccess(slaPeople, "peer", "admin", "emp"), { view: true, edit: true });
+});
+
+test("validateSla checks fields", () => {
+  assert.equal(validateSla({ title: "x" }), "Give the SLA a title");
+  assert.equal(validateSla({ title: "Reply to parents", review_period: "never" }), "Choose a review period");
+  assert.deepEqual(validateSla({ title: " Reply to parents ", target: "2 hours" }), {
+    title: "Reply to parents",
+    description: "",
+    target: "2 hours",
+    review_period: "monthly",
+  });
+});
+
+import { leaveBalances, leaveDayCount, leaveWorkingDates, splitLeaveDays, validateLeaveRequest } from "./pure.js";
+
+test("leave working days skip Sundays and holidays, keep Saturdays", () => {
+  // 2027-01-24 Sun, 25 Mon, 26 Tue (Republic Day), 27 Wed, 30 Sat
+  assert.deepEqual(leaveWorkingDates("2027-01-24", "2027-01-27", ["2027-01-26"]), ["2027-01-25", "2027-01-27"]);
+  assert.equal(leaveDayCount({ leave_type: "earned", start_date: "2027-01-30", end_date: "2027-01-31" }, []), 1);
+  assert.equal(leaveDayCount({ leave_type: "sick", start_date: "2027-01-25", end_date: "2027-01-25", half_day: true }, []), 0.5);
+  assert.equal(leaveDayCount({ leave_type: "maternity", start_date: "2027-01-24", end_date: "2027-01-30" }, []), 7);
+});
+
+test("earned leave accrues 1.5 a month and carries at most 10 into the next year", () => {
+  const jan = leaveBalances({ opening: { as_of: "2027-01-01", earned: 2, sick: null }, requests: [], asOf: "2027-01-15" });
+  assert.deepEqual(jan.earned, { carried_in: 2, accrued: 1.5, taken: 0, booked: 0, available: 3.5 });
+  const dec = leaveBalances({ opening: null, requests: [{ leave_type: "earned", start_date: "2027-03-02", status: "approved", paid_days: 3 }], asOf: "2027-12-01" });
+  assert.equal(dec.earned.available, 15);
+  const next = leaveBalances({ opening: null, requests: [], asOf: "2028-02-10" });
+  assert.deepEqual(next.earned, { carried_in: 10, accrued: 3, taken: 0, booked: 0, available: 13 });
+  const before = leaveBalances({ opening: null, requests: [], asOf: "2026-12-21" });
+  assert.equal(before.earned.available, 0);
+});
+
+test("sick leave is 4 a year and pending requests are booked", () => {
+  const b = leaveBalances({
+    opening: null,
+    requests: [
+      { leave_type: "sick", start_date: "2027-02-01", status: "approved", paid_days: 1 },
+      { leave_type: "sick", start_date: "2027-02-05", status: "pending", paid_days: 0.5 },
+      { leave_type: "sick", start_date: "2026-12-01", status: "approved", paid_days: 2 },
+      { leave_type: "sick", start_date: "2027-03-01", status: "rejected", paid_days: 2 },
+    ],
+    asOf: "2027-06-01",
+  });
+  assert.deepEqual(b.sick, { allowance: 4, taken: 1, booked: 0.5, available: 2.5, expires_on: "2027-12-31" });
+  const nextYear = leaveBalances({ opening: null, requests: [{ leave_type: "sick", start_date: "2027-02-01", status: "approved", paid_days: 4 }], asOf: "2028-01-02" });
+  assert.equal(nextYear.sick.available, 4);
+});
+
+test("days beyond the balance are unpaid", () => {
+  const b = leaveBalances({ opening: null, requests: [], asOf: "2027-02-10" });
+  assert.deepEqual(splitLeaveDays("earned", 5, b), { paid_days: 3, unpaid_days: 2 });
+  assert.deepEqual(splitLeaveDays("sick", 2, b), { paid_days: 2, unpaid_days: 0 });
+  assert.deepEqual(splitLeaveDays("maternity", 180, b), { paid_days: 180, unpaid_days: 0 });
+});
+
+test("validateLeaveRequest", () => {
+  assert.equal(validateLeaveRequest({ leave_type: "x" }, "2027-01-10"), "Choose a leave type");
+  assert.equal(validateLeaveRequest({ leave_type: "earned", start_date: "2027-01-05" }, "2027-01-10"), "Earned and maternity leave must be applied for today or a future date");
+  assert.equal(validateLeaveRequest({ leave_type: "earned", start_date: "2027-01-12", end_date: "2027-01-13", half_day: true }, "2027-01-10"), "A half day is for one day of earned or sick leave");
+  assert.deepEqual(validateLeaveRequest({ leave_type: "sick", start_date: "2027-01-05" }, "2027-01-10"), {
+    leave_type: "sick", start_date: "2027-01-05", end_date: "2027-01-05", half_day: false, reason: "",
+  });
+});

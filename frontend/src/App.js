@@ -14,6 +14,8 @@ import Notifications from "@/pages/Notifications";
 import ChangePassword from "@/pages/ChangePassword";
 import ForgotPassword from "@/pages/ForgotPassword";
 import Admin from "@/pages/Admin";
+import PersonPage from "@/pages/PersonPage";
+import Leave from "@/pages/Leave";
 
 const Loader = () => (
   <div className="min-h-screen flex items-center justify-center bg-slate-50">
@@ -46,9 +48,12 @@ function App() {
             <Route path="/achievements" element={<ContentPage pageKey="achievements" eyebrow="Milestones & Achievements" badgeClass="bg-amber-100 text-amber-900 border border-amber-300/40" testid="achievements-page" />} />
             <Route path="/benefits" element={<ContentPage pageKey="benefits" eyebrow="Employee Benefits & Perks" badgeClass="bg-sky-100 text-sky-900 border border-sky-300/40" testid="benefits-page" />} />
             <Route path="/timesheet" element={<Timesheet />} />
+            <Route path="/leave" element={<Leave />} />
             <Route path="/reviews" element={<Reviews />} />
             <Route path="/feedback" element={<Feedback />} />
             <Route path="/org-chart" element={<OrgChart />} />
+            <Route path="/my-chart" element={<PersonPage />} />
+            <Route path="/people/:id" element={<PersonPage />} />
             <Route path="/notifications" element={<Notifications />} />
             <Route path="/admin" element={<Protected admin><Admin /></Protected>} />
             <Route path="/account/password" element={<ChangePassword embedded />} />

@@ -8,12 +8,14 @@ import { Search, Slack, ArrowLeft, ChevronRight } from "lucide-react";
 
 const PROCESSES = [
   { name: "Timesheet & Calendar", to: "/timesheet", keys: "timesheet attendance hours task calendar time sheet" },
+  { name: "Leave Calendar", to: "/leave", keys: "leave holiday vacation sick maternity earned balance off" },
   { name: "Periodic Reviews", to: "/reviews", keys: "review weekly monthly quarterly annual appraisal performance" },
   { name: "Feedback & Grievances", to: "/feedback", keys: "feedback grievance suggestion complaint" },
   { name: "Employee Benefits", to: "/benefits", keys: "benefits insurance medical perks refreshment counselling" },
   { name: "Valuation & Market Cap", to: "/valuation", keys: "valuation market cap funding worth" },
   { name: "Milestones & Achievements", to: "/achievements", keys: "achievements milestones wins" },
   { name: "Org Chart", to: "/org-chart", keys: "org chart hierarchy reporting structure" },
+  { name: "My Chart & SLAs", to: "/my-chart", keys: "my chart manager skip manager reporting line sla slas targets" },
   { name: "Notification Hub", to: "/notifications", keys: "notifications alerts whatsapp reminders" },
   { name: "Admin Console", to: "/admin", keys: "admin employees penalty broadcast settings", adminOnly: true },
 ];
