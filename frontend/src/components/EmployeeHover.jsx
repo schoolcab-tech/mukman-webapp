@@ -1,4 +1,6 @@
 import { HoverCard, HoverCardTrigger, HoverCardContent } from "@/components/ui/hover-card";
+import { cloneElement, isValidElement } from "react";
+import { useNavigate } from "react-router-dom";
 import { Slack } from "lucide-react";
 
 export function slackDeepLink(emp, teamId) {
@@ -9,6 +11,7 @@ export function slackDeepLink(emp, teamId) {
 }
 
 export default function EmployeeHover({ employee, people = [], teamId = "", children }) {
+  const navigate = useNavigate();
   if (!employee) return children;
   const mgr = people.find((p) => p.id === employee.reports_to);
   const reportees = people.filter((p) => p.reports_to === employee.id);
@@ -16,7 +19,15 @@ export default function EmployeeHover({ employee, people = [], teamId = "", chil
 
   return (
     <HoverCard openDelay={150} closeDelay={150}>
-      <HoverCardTrigger asChild>{children}</HoverCardTrigger>
+      <HoverCardTrigger asChild>
+        {/* Cards without their own click action open the person's chart and SLAs page. */}
+        {isValidElement(children) && !children.props.onClick
+          ? cloneElement(children, {
+            onClick: () => navigate(`/people/${employee.id}`),
+            style: { ...(children.props.style || {}), cursor: "pointer" },
+          })
+          : children}
+      </HoverCardTrigger>
       <HoverCardContent className="w-80 p-0 overflow-hidden" data-testid={`employee-hover-${employee.id}`}>
         <div className="bg-slate-900 px-4 py-3 flex items-center gap-3">
           <div className="h-9 w-9 rounded-full bg-slate-800 text-cyan-400 flex items-center justify-center text-xs font-bold font-display shrink-0">
@@ -28,6 +39,14 @@ export default function EmployeeHover({ employee, people = [], teamId = "", chil
           </div>
         </div>
         <div className="p-4 space-y-3">
+          <button
+            type="button"
+            onClick={() => navigate(`/people/${employee.id}`)}
+            data-testid={`employee-open-page-${employee.id}`}
+            className="w-full text-center text-xs font-semibold text-cyan-700 hover:text-cyan-600"
+          >
+            Open chart & SLAs →
+          </button>
           <div className="flex flex-col items-center text-center" data-testid={`employee-hover-chart-${employee.id}`}>
             {mgr ? (
               <>

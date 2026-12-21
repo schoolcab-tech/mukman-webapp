@@ -6,8 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import GlobalSearch from "@/components/GlobalSearch";
 import {
-  LayoutGrid, TrendingUp, Award, Sparkles, Calendar, FileCheck,
-  MessageSquareText, Network, BellRing, ShieldAlert, KeyRound, LogOut, Menu, X, Bell, Search,
+  LayoutGrid, TrendingUp, Award, Sparkles, Calendar, CalendarDays, FileCheck,
+  MessageSquareText, Network, UserCircle, BellRing, ShieldAlert, KeyRound, LogOut, Menu, X, Bell, Search,
 } from "lucide-react";
 
 const SECTIONS = [
@@ -24,9 +24,11 @@ const SECTIONS = [
     label: "WORK & COMPLIANCE",
     items: [
       { to: "/timesheet", name: "Timesheet & Calendar", icon: Calendar, id: "timesheets" },
+      { to: "/leave", name: "Leave Calendar", icon: CalendarDays, id: "leave" },
       { to: "/reviews", name: "Periodic Reviews", icon: FileCheck, id: "reviews" },
       { to: "/feedback", name: "Feedback & Grievances", icon: MessageSquareText, id: "feedback" },
       { to: "/org-chart", name: "Org Chart", icon: Network, id: "orgchart" },
+      { to: "/my-chart", name: "My Chart & SLAs", icon: UserCircle, id: "mychart" },
     ],
   },
   {

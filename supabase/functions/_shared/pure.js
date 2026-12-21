@@ -625,3 +625,190 @@ export const AI_MODELS = {
   "claude-sonnet-5": "anthropic",
   "claude-sonnet-4-6": "anthropic",
 };
+
+// Everyone above a person: their manager, any "also reports to" managers, and so on up the chain.
+export function managersAbove(users, personId) {
+  const byId = new Map(users.map((u) => [String(u.id), u]));
+  const above = [];
+  const seen = new Set([String(personId)]);
+  const start = byId.get(String(personId));
+  const queue = start ? directManagers(start) : [];
+  while (queue.length) {
+    const id = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const manager = byId.get(id);
+    if (!manager) continue;
+    above.push(manager);
+    queue.push(...directManagers(manager));
+  }
+  return above;
+}
+
+function directManagers(user) {
+  const ids = [];
+  if (user.reports_to) ids.push(String(user.reports_to));
+  for (const extra of Array.isArray(user.also_reports_to) ? user.also_reports_to : []) ids.push(String(extra));
+  return ids;
+}
+
+// SLA access for one person's SLAs.
+// View: the person, everyone above them, and admin.
+// Edit: their managers (reports_to and also_reports_to), those managers' own managers (skip level), and admin.
+export function slaAccess(users, viewerId, viewerRole, personId) {
+  const viewer = String(viewerId);
+  const person = users.find((u) => String(u.id) === String(personId));
+  if (!person) return { view: false, edit: false };
+  if (viewerRole === "admin") return { view: true, edit: true };
+  const managers = directManagers(person);
+  const byId = new Map(users.map((u) => [String(u.id), u]));
+  const skips = managers.flatMap((id) => {
+    const manager = byId.get(id);
+    return manager ? directManagers(manager) : [];
+  });
+  const edit = managers.includes(viewer) || skips.includes(viewer);
+  const view = edit || viewer === String(person.id) || managersAbove(users, person.id).some((u) => String(u.id) === viewer);
+  return { view, edit };
+}
+
+export const SLA_PERIODS = ["daily", "weekly", "monthly", "quarterly", "yearly"];
+
+export function validateSla(body) {
+  const title = String(body?.title || "").trim();
+  const description = String(body?.description || "").trim();
+  const target = String(body?.target || "").trim();
+  const period = String(body?.review_period || "monthly").trim();
+  if (title.length < 3) return "Give the SLA a title";
+  if (title.length > 160) return "Keep the title under 160 characters";
+  if (description.length > 2000) return "Keep the description under 2000 characters";
+  if (target.length > 300) return "Keep the target under 300 characters";
+  if (!SLA_PERIODS.includes(period)) return "Choose a review period";
+  return { title, description, target, review_period: period };
+}
+
+// ---- Leave ----
+// Earned leave: 1.5 days credited on the 1st of every month from LEAVE_START_MONTH, cumulative.
+// Unused earned leave carries into the next year up to EARNED_CARRY_CAP days.
+// Sick leave: SICK_PER_YEAR days each calendar year, expiring on 31 Dec.
+// Maternity leave: up to MATERNITY_DAYS calendar days per request.
+// Working days are Monday to Saturday; Sundays and listed public holidays are not counted.
+export const LEAVE_TYPES = ["earned", "sick", "maternity"];
+export const LEAVE_START_MONTH = "2027-01";
+export const EARNED_PER_MONTH = 1.5;
+export const EARNED_CARRY_CAP = 10;
+export const SICK_PER_YEAR = 4;
+export const MATERNITY_DAYS = 180;
+
+function validLeaveDay(iso) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(iso || "")) && !Number.isNaN(Date.parse(`${iso}T00:00:00Z`));
+}
+
+function dayOfWeek(iso) {
+  return new Date(`${iso}T00:00:00Z`).getUTCDay();
+}
+
+function monthIndex(ym) {
+  const [y, m] = ym.split("-").map(Number);
+  return y * 12 + (m - 1);
+}
+
+export function leaveDates(start, end) {
+  const out = [];
+  for (let d = start; d <= end && out.length < 400; d = addDays(d, 1)) out.push(d);
+  return out;
+}
+
+/** @param {string[]} [holidays] */
+export function leaveWorkingDates(start, end, holidays = []) {
+  const off = new Set(holidays);
+  return leaveDates(start, end).filter((d) => dayOfWeek(d) !== 0 && !off.has(d));
+}
+
+// How many leave days a request uses: working days for earned and sick, calendar days for maternity.
+/** @param {any} request @param {string[]} [holidays] */
+export function leaveDayCount({ leave_type, start_date, end_date, half_day }, holidays = []) {
+  if (leave_type === "maternity") return leaveDates(start_date, end_date).length;
+  const working = leaveWorkingDates(start_date, end_date, holidays).length;
+  if (half_day) return working ? 0.5 : 0;
+  return working;
+}
+
+// Balances as of a date. opening = { as_of, earned, sick } or null.
+// requests = the person's pending and approved requests with leave_type, start_date and paid_days.
+/** @param {{ opening?: any, requests?: any[], asOf: string }} args */
+export function leaveBalances({ opening = null, requests = [], asOf }) {
+  const asOfMonth = asOf.slice(0, 7);
+  const year = Number(asOf.slice(0, 4));
+  const openingMonth = opening?.as_of ? opening.as_of.slice(0, 7) : LEAVE_START_MONTH;
+  const firstMonth = monthIndex(openingMonth) > monthIndex(LEAVE_START_MONTH) ? openingMonth : LEAVE_START_MONTH;
+  const firstYear = Number(firstMonth.slice(0, 4));
+  const used = (type, y, statuses) =>
+    requests
+      .filter((r) => r.leave_type === type && Number(String(r.start_date).slice(0, 4)) === y && statuses.includes(r.status))
+      .reduce((sum, r) => sum + Number(r.paid_days || 0), 0);
+  const accruedIn = (y) => {
+    if (monthIndex(asOfMonth) < monthIndex(firstMonth)) return 0;
+    const from = Math.max(monthIndex(firstMonth), y * 12);
+    const to = Math.min(monthIndex(asOfMonth), y * 12 + 11);
+    return to >= from ? (to - from + 1) * EARNED_PER_MONTH : 0;
+  };
+  let carried = Number(opening?.earned || 0);
+  let earned = { carried_in: 0, accrued: 0, taken: 0, booked: 0, available: 0 };
+  if (year < firstYear) {
+    earned = { carried_in: carried, accrued: 0, taken: 0, booked: 0, available: carried };
+  } else {
+    for (let y = firstYear; y <= year; y += 1) {
+      const start = y === firstYear ? carried : Math.min(EARNED_CARRY_CAP, Math.max(0, carried));
+      const accrued = accruedIn(y);
+      const taken = used("earned", y, ["approved"]);
+      const booked = used("earned", y, ["pending"]);
+      const end = start + accrued - taken - booked;
+      earned = { carried_in: round2(start), accrued: round2(accrued), taken: round2(taken), booked: round2(booked), available: round2(end) };
+      carried = end;
+    }
+  }
+  const openingYear = opening?.as_of ? Number(opening.as_of.slice(0, 4)) : null;
+  const sickAllowance = openingYear === year && opening?.sick != null ? Number(opening.sick) : SICK_PER_YEAR;
+  const sickTaken = used("sick", year, ["approved"]);
+  const sickBooked = used("sick", year, ["pending"]);
+  return {
+    year,
+    earned,
+    sick: {
+      allowance: round2(sickAllowance),
+      taken: round2(sickTaken),
+      booked: round2(sickBooked),
+      available: round2(Math.max(0, sickAllowance - sickTaken - sickBooked)),
+      expires_on: `${year}-12-31`,
+    },
+    maternity: { allowance: MATERNITY_DAYS },
+  };
+}
+
+// Split a request's days into paid and unpaid using the balance available when it starts.
+export function splitLeaveDays(type, days, balances) {
+  let available = 0;
+  if (type === "earned") available = Math.max(0, balances.earned.available);
+  else if (type === "sick") available = Math.max(0, balances.sick.available);
+  else if (type === "maternity") available = MATERNITY_DAYS;
+  const paid = round2(Math.min(days, available));
+  return { paid_days: paid, unpaid_days: round2(days - paid) };
+}
+
+export function validateLeaveRequest(body, today) {
+  const leaveType = String(body?.leave_type || "");
+  const start = String(body?.start_date || "");
+  const end = String(body?.end_date || start);
+  const halfDay = Boolean(body?.half_day);
+  const reason = String(body?.reason || "").trim();
+  if (!LEAVE_TYPES.includes(leaveType)) return "Choose a leave type";
+  if (!validLeaveDay(start) || !validLeaveDay(end)) return "Choose valid dates";
+  if (end < start) return "The end date is before the start date";
+  if (leaveDates(start, end).length > (leaveType === "maternity" ? MATERNITY_DAYS : 60)) {
+    return leaveType === "maternity" ? `Maternity leave is up to ${MATERNITY_DAYS} days` : "Apply for at most 60 days at a time";
+  }
+  if (halfDay && (start !== end || leaveType === "maternity")) return "A half day is for one day of earned or sick leave";
+  if (leaveType !== "sick" && start < today) return "Earned and maternity leave must be applied for today or a future date";
+  if (reason.length > 500) return "Keep the reason under 500 characters";
+  return { leave_type: leaveType, start_date: start, end_date: end, half_day: halfDay, reason };
+}
